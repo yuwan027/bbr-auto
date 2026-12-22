@@ -85,11 +85,16 @@ In `/sys/module/tcp_bbr_auto/parameters/`. Changes apply immediately.
 ```
 
 Writes [`sysctl.conf`](sysctl.conf) to `/etc/sysctl.d/99-tuning.conf`, adds a
-`tcp_mem` sized to the machine's RAM, and applies it. It **deletes everything in
-`/etc/sysctl.d` and empties `/etc/sysctl.conf`** first. It works without the
-module; if the module is installed, `bbr_auto` stays the default.
+`tcp_mem` sized to the machine's RAM, and applies it. Other sysctl files are left
+alone; if one of them sets the same keys, the script lists those lines. It works
+without the module; if the module is installed, `bbr_auto` stays the default.
 
-The profile targets servers with many connections. It enables IPv4 forwarding.
+The profile targets servers with many connections. Existing network interfaces
+switch to `fq` after a reboot.
+
+`tcp_syn_retries` is deliberately not lowered: with a value of 2, connection
+attempts fail after about 7 seconds, which makes `mtr -T` 0.95 exit with
+`Unexpected mtr-packet error` when a hop does not answer.
 
 ## License
 
