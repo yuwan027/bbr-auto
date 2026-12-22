@@ -92,9 +92,9 @@ without the module; if the module is installed, `bbr_auto` stays the default.
 The profile targets servers with many connections. Existing network interfaces
 switch to `fq` after a reboot.
 
-`tcp_syn_retries` is deliberately not lowered: with a value of 2, connection
-attempts fail after about 7 seconds, which makes `mtr -T` 0.95 exit with
-`Unexpected mtr-packet error` when a hop does not answer.
+`tcp_syn_retries = 2` makes connection attempts to dead hosts fail after about
+7 seconds. `mtr -T` 0.95 waits longer than that and exits with
+`Unexpected mtr-packet error` when a hop does not answer; use `mtr -T -Z 5`.
 
 ## License
 
