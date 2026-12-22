@@ -102,7 +102,7 @@ struct bbr {
 	u32	rtt_cnt;	    /* count of packet-timed rounds elapsed */
 	u32     next_rtt_delivered; /* scb->tx.delivered at end of round */
 	u16	win_del;	/* loss window: packets delivered */
-	u16	win_lost;	/* loss window: packets lost */
+	u16	win_lost;	/* loss window: low bits of tp->lost at its start */
 	u64	cycle_mstamp;	     /* time of this cycle phase start */
 	u32     mode:3,		     /* current bbr_mode in state machine */
 		prev_ca_state:3,     /* CA state on previous ACK */
@@ -147,6 +147,11 @@ struct bbr {
  * loss is not caused by congestion. Such a flow stops treating loss as a
  * signal: no cwnd reduction, no policer detection, and stronger probing.
  * Every other flow runs unmodified BBR.
+ *
+ * A full link with shallow buffers also drops packets without raising the RTT.
+ * Sending harder there only adds loss, so entering is a trial: a flow whose loss
+ * rises without a matching gain in delivery rate leaves again and does not
+ * retry for a while.
  */
 static bool enable = true;
 module_param(enable, bool, 0644);
@@ -170,59 +175,159 @@ MODULE_PARM_DESC(a_cruise, "loss-tolerant cruising pacing gain, 256 = 1.0");
 MODULE_PARM_DESC(a_rtts, "loss-tolerant bandwidth filter length in round trips");
 
 static atomic_t n_on = ATOMIC_INIT(0), n_off = ATOMIC_INIT(0);
+static atomic_t n_back = ATOMIC_INIT(0);
 static int cnt_get(char *buf, const struct kernel_param *kp)
 {
-	return sprintf(buf, "%d %d\n", atomic_read(&n_on), atomic_read(&n_off));
+	return sprintf(buf, "%d %d %d\n", atomic_read(&n_on),
+		       atomic_read(&n_off), atomic_read(&n_back));
 }
 static const struct kernel_param_ops cnt_ops = { .get = cnt_get };
 module_param_cb(flips, &cnt_ops, NULL, 0444);
-MODULE_PARM_DESC(flips, "times flows entered and left loss-tolerant mode");
+MODULE_PARM_DESC(flips, "times flows entered loss-tolerant mode, left it, and left it because it did not help");
 
 static bool bbr_aggr(const struct bbr *bbr)
 {
-	return bbr->aggr && READ_ONCE(enable);
+	return bbr->aggr;
+}
+
+static void bbr_reset_lt_bw_sampling(struct sock *sk);
+
+#define WIN_MASK	0x1fff	/* win_start counts 250ms units in 13 bits */
+#define WIN_COOL	240	/* 60s without loss-tolerant mode */
+#define TRIAL_LOSS_MAX	210U	/* permille */
+
+static u32 bbr_win_now(void)
+{
+	return (tcp_jiffies32 / (HZ / 4)) & WIN_MASK;
+}
+
+static void bbr_win_reset(struct sock *sk, u32 start)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+
+	bbr->win_start = start & WIN_MASK;
+	bbr->win_del = 0;
+	bbr->win_lost = (u16)tcp_sk(sk)->lost;
+}
+
+/* Long-term bw sampling is off in loss-tolerant mode, so its fields hold the
+ * trial: lt_bw is the delivery rate before entering (packets per 250ms),
+ * lt_last_lost packs the loss before entering (permille) and the start time,
+ * lt_last_delivered and lt_last_stamp are tp->delivered and tp->lost at start.
+ */
+static void bbr_trial_start(struct sock *sk, u32 now, u32 permille)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct bbr *bbr = inet_csk_ca(sk);
+
+	bbr->lt_last_lost = permille << 16 | now;
+	bbr->lt_last_delivered = tp->delivered;
+	bbr->lt_last_stamp = tp->lost;
+}
+
+/* Did loss rise since entering without the rate going up by half? Above
+ * TRIAL_LOSS_MAX the rate does not matter: flows sharing a full link enter one
+ * after another, so some of them gain at the expense of the others, and the
+ * later ones start from loss the earlier ones caused.
+ */
+static bool bbr_trial_failed(struct sock *sk, u32 now)
+{
+	struct tcp_sock *tp = tcp_sk(sk);
+	struct bbr *bbr = inet_csk_ca(sk);
+	u32 before = bbr->lt_last_lost >> 16;
+	u32 el = (now - bbr->lt_last_lost) & WIN_MASK;
+	u32 del = tp->delivered - bbr->lt_last_delivered;
+	u32 lost = tp->lost - bbr->lt_last_stamp;
+	u32 loss;
+	bool failed;
+
+	if (el >= 120) {	/* mostly idle, start over */
+		bbr_trial_start(sk, now, before);
+		return false;
+	}
+	if (el < 16 || del + lost < 800)
+		return false;
+	loss = div_u64((u64)lost * 1000, del + lost);
+	failed = loss > TRIAL_LOSS_MAX ||
+		 (loss > before + max(40U, before * 2 / 5) &&
+		  (u64)del * 2 < (u64)bbr->lt_bw * 3 * el);
+	bbr_trial_start(sk, now, before);
+	return failed;
+}
+
+static void bbr_aggr_leave(struct sock *sk)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+
+	bbr->aggr = 0;
+	bbr->aggr_hits = 0;
+	atomic_inc(&n_off);
+	bbr_reset_lt_bw_sampling(sk);
 }
 
 static void bbr_aggr_update(struct sock *sk, const struct rate_sample *rs)
 {
+	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
-	u32 now = (tcp_jiffies32 / (HZ / 4)) & 0x1fff;
-	u32 el = (now - bbr->win_start) & 0x1fff;
+	u32 now = bbr_win_now();
+	u32 el = (now - bbr->win_start) & WIN_MASK;
 	u32 total, lost;
-	u64 srtt = tcp_sk(sk)->srtt_us >> 3, min_rtt = bbr->min_rtt_us;
+	u64 srtt = tp->srtt_us >> 3, min_rtt = bbr->min_rtt_us;
 	bool vote;
 
+	if (bbr->aggr && !READ_ONCE(enable))
+		bbr_aggr_leave(sk);
+
+	/* win_start lies ahead while a failed trial cools down */
+	if (el >= WIN_MASK + 1 - WIN_COOL) {
+		bbr->win_lost = (u16)tp->lost;
+		return;
+	}
+
 	bbr->win_del = min_t(u32, bbr->win_del + rs->acked_sacked, U16_MAX);
-	bbr->win_lost = min_t(u32, bbr->win_lost + max(rs->losses, 0), U16_MAX);
-	lost = bbr->win_lost;
+	if (el < 4 && bbr->win_del < 60000)
+		return;
+	/* tp->lost also counts loss found by timers, rs->losses does not */
+	lost = (u16)((u16)tp->lost - bbr->win_lost);
 	total = bbr->win_del + lost;
-	if (el < 4) {
-		if (total > 60000) {
-			bbr->win_del >>= 1;
-			bbr->win_lost >>= 1;
+	/* the last window before entering is the baseline, so make it longer */
+	if (total < (!bbr->aggr && bbr->aggr_hits == 2 ? 400 : 100)) {
+		if (el >= 120) {
+			bbr->aggr_hits = 0;
+			bbr_win_reset(sk, now);
 		}
 		return;
 	}
-	if (total < 100 && el < 120)
-		return;
-	if (total >= 100) {
-		if (!bbr->aggr)
-			vote = lost * 100 > READ_ONCE(on_pct) * total &&
-			       srtt < min_rtt + min_rtt / 2 + 15000;
-		else
-			vote = lost * 100 < READ_ONCE(off_pct) * total ||
-			       srtt > 2 * min_rtt + 20000;
-		if (!vote) {
+	if (bbr->aggr) {
+		if (bbr_trial_failed(sk, now)) {
+			bbr_aggr_leave(sk);
+			atomic_inc(&n_back);
+			bbr_win_reset(sk, now + WIN_COOL);
+			return;
+		}
+		vote = lost * 100 < READ_ONCE(off_pct) * total ||
+		       srtt > 2 * min_rtt + 20000;
+	} else {
+		vote = lost * 100 > READ_ONCE(on_pct) * total &&
+		       srtt < min_rtt + min_rtt / 2 + 15000 &&
+		       READ_ONCE(enable);
+	}
+	if (!vote) {
+		bbr->aggr_hits = 0;
+	} else if (++bbr->aggr_hits == (bbr->aggr ? 2 : 3)) {
+		if (bbr->aggr) {
+			bbr_aggr_leave(sk);
+		} else {
+			bbr->aggr = 1;
 			bbr->aggr_hits = 0;
-		} else if (++bbr->aggr_hits == (bbr->aggr ? 2 : 3)) {
-			bbr->aggr = !bbr->aggr;
-			bbr->aggr_hits = 0;
-			atomic_inc(bbr->aggr ? &n_on : &n_off);
+			atomic_inc(&n_on);
+			bbr->lt_use_bw = 0;
+			bbr->lt_is_sampling = false;
+			bbr->lt_bw = bbr->win_del / max(el, 1U);
+			bbr_trial_start(sk, now, lost * 1000 / total);
 		}
 	}
-	bbr->win_start = now;
-	bbr->win_del = 0;
-	bbr->win_lost = 0;
+	bbr_win_reset(sk, now);
 }
 
 /* Window length of bw filter (in rounds): */
@@ -797,11 +902,8 @@ static void bbr_lt_bw_sampling(struct sock *sk, const struct rate_sample *rs)
 	u64 bw;
 	u32 t;
 
-	if (bbr_aggr(bbr)) {
-		if (bbr->lt_use_bw || bbr->lt_is_sampling)
-			bbr_reset_lt_bw_sampling(sk);
+	if (bbr_aggr(bbr))	/* the fields hold the trial, see above */
 		return;
-	}
 
 	if (bbr->lt_use_bw) {	/* already using long-term rate, lt_bw? */
 		if (bbr->mode == BBR_PROBE_BW && bbr->round_start &&
@@ -1165,9 +1267,7 @@ static void bbr_init(struct sock *sk)
 	struct bbr *bbr = inet_csk_ca(sk);
 
 	bbr->prior_cwnd = 0;
-	bbr->win_del = 0;
-	bbr->win_lost = 0;
-	bbr->win_start = (tcp_jiffies32 / (HZ / 4)) & 0x1fff;
+	bbr_win_reset(sk, bbr_win_now());
 	bbr->aggr = 0;
 	bbr->aggr_hits = 0;
 	tp->snd_ssthresh = TCP_INFINITE_SSTHRESH;
@@ -1221,7 +1321,8 @@ static u32 bbr_undo_cwnd(struct sock *sk)
 
 	bbr->full_bw = 0;   /* spurious slow-down; reset full pipe detection */
 	bbr->full_bw_cnt = 0;
-	bbr_reset_lt_bw_sampling(sk);
+	if (!bbr_aggr(bbr))
+		bbr_reset_lt_bw_sampling(sk);
 	return tcp_snd_cwnd(tcp_sk(sk));
 }
 

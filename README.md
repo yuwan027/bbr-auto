@@ -16,6 +16,12 @@ Loss is measured per connection in windows of about one second.
   the RTT stays close to its minimum.
 - **Leave it**: two windows in a row lose less than 2%, or the RTT has clearly
   grown, which means a queue is building up.
+- **Give up on it**: a full link with shallow buffers drops packets without
+  raising the RTT, and sending harder there only adds loss. A connection whose
+  loss passes 21%, or rises noticeably without the rate going up by half, leaves
+  and does not try again for 60 seconds.
+
+None of this needs to know the bandwidth of the link.
 
 In loss-tolerant mode a connection keeps its window on loss, skips BBR's
 policer detection, remembers the best bandwidth for longer and probes harder.
@@ -32,6 +38,15 @@ connection, 12 seconds per run, 10 runs each.
 
 Without loss, or with 0.3% loss, it did not switch modes.
 
+A full link, simulated on Linux 6.1: 20 Mbit/s, 60 ms RTT, a 20-packet buffer and
+no random loss. Loss at the bottleneck, `bbr` for 24 seconds and `bbr_auto` for
+42:
+
+| Connections | `bbr` | `bbr_auto` at first | `bbr_auto` after about 30 s |
+|---|---|---|---|
+| 10 | 12-17% | 20-28% | 7-15% |
+| 20 | 15-19% | 22-30% | 15-18% |
+
 - Lost packets still have to be sent again: 13% loss costs about 15% more traffic.
 - In loss-tolerant mode it takes more than its share from plain BBR on the same
   bottleneck.
@@ -46,15 +61,18 @@ Debian or Ubuntu, Linux 6.1 to 6.12. Tested on 6.1 and 6.12.
 ./install.sh
 ```
 
-This builds the module with DKMS, loads it now and on every boot, and makes it
-the default for new connections. Existing connections keep their algorithm.
+This builds the module with DKMS and installs `bbr-auto.service`, which loads it
+on every boot and makes it the default for new connections. If the module is
+missing, for example after a kernel upgrade it was not built for, the default is
+`bbr`. Existing connections keep their algorithm. After an update, reboot to
+replace a module that is in use.
 
 Check it:
 
 ```sh
 sysctl net.ipv4.tcp_congestion_control
 ss -ti | grep bbr_auto
-cat /sys/module/tcp_bbr_auto/parameters/flips   # entered, left
+cat /sys/module/tcp_bbr_auto/parameters/flips   # entered, left, gave up
 ```
 
 Go back to BBR:
@@ -86,11 +104,14 @@ In `/sys/module/tcp_bbr_auto/parameters/`. Changes apply immediately.
 
 Writes [`sysctl.conf`](sysctl.conf) to `/etc/sysctl.d/99-tuning.conf`, adds a
 `tcp_mem` sized to the machine's RAM, and applies it. Other sysctl files are left
-alone; if one of them sets the same keys, the script lists those lines. It works
-without the module; if the module is installed, `bbr_auto` stays the default.
+alone; if a file read later sets the same keys, the script lists those lines. It
+works without the module; if `install.sh` was run, `bbr_auto` stays the default.
 
 The profile targets servers with many connections. Existing network interfaces
-switch to `fq` after a reboot.
+switch to `fq` after a reboot. Restart services to give their connections the new
+default buffer sizes.
+
+To undo it, delete `/etc/sysctl.d/99-tuning.conf` and reboot.
 
 `tcp_syn_retries = 2` makes connection attempts to dead hosts fail after about
 7 seconds. `mtr -T` 0.95 waits longer than that and exits with
