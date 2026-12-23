@@ -1,7 +1,10 @@
 /* Bottleneck Bandwidth and RTT (BBR) congestion control
  *
  * Modified from net/ipv4/tcp_bbr.c (Linux 6.1): adds a per-flow loss-tolerant
- * mode, see "Adaptive part" below.
+ * mode, see "Adaptive part" below, and changes three decisions for all flows:
+ *   - STARTUP tells a rise in path delay from a full pipe (delay_probe)
+ *   - idle and app-limited periods do not age the bandwidth filter (keep_bw)
+ *   - the retransmit timer stops doubling at 4 seconds (fast_retry)
  *
  * BBR congestion control computes the sending rate based on the delivery
  * rate (throughput) estimated from ACKs. In a nutshell:
@@ -103,7 +106,13 @@ struct bbr {
 	u32     next_rtt_delivered; /* scb->tx.delivered at end of round */
 	u16	win_del;	/* loss window: packets delivered */
 	u16	win_lost;	/* loss window: low bits of tp->lost at its start */
-	u64	cycle_mstamp;	     /* time of this cycle phase start */
+	union {
+		u64	cycle_mstamp;	/* PROBE_BW: time of this cycle phase start */
+		struct {		/* STARTUP: */
+			u32	delay_ref_us;	/* RTT the inflight cap is based on */
+			u32	round_rtt_us;	/* min RTT in this round */
+		};
+	};
 	u32     mode:3,		     /* current bbr_mode in state machine */
 		prev_ca_state:3,     /* CA state on previous ACK */
 		packet_conservation:1,  /* use packet conservation? */
@@ -126,7 +135,7 @@ struct bbr {
 		has_seen_rtt:1, /* have we seen an RTT sample yet? */
 		aggr:1,		/* path has loss not caused by queueing */
 		aggr_hits:2,	/* consecutive windows voting to flip aggr */
-		unused_b:2;
+		delay_lvl:2;	/* times STARTUP inflight was rebased */
 	u32	prior_cwnd;	/* prior cwnd upon entering loss recovery */
 	u32	full_bw;	/* recent bw, to estimate if pipe is full */
 
@@ -136,7 +145,9 @@ struct bbr {
 	u32	ack_epoch_acked:20,	/* packets (S)ACKed in sampling epoch */
 		extra_acked_win_rtts:5,	/* age of extra_acked, in round trips */
 		extra_acked_win_idx:1,	/* current index in extra_acked array */
-		unused_c:6;
+		chk:2,		/* loss check, see bbr_trial_check() */
+		chk_own:1,	/* the last loss check blamed this flow */
+		unused_c:3;
 };
 
 #define CYCLE_LEN	8	/* number of phases in a pacing gain cycle */
@@ -146,12 +157,10 @@ struct bbr {
  * A flow that keeps losing packets while its RTT stays flat is on a path whose
  * loss is not caused by congestion. Such a flow stops treating loss as a
  * signal: no cwnd reduction, no policer detection, and stronger probing.
- * Every other flow runs unmodified BBR.
  *
  * A full link with shallow buffers also drops packets without raising the RTT.
- * Sending harder there only adds loss, so entering is a trial: a flow whose loss
- * rises without a matching gain in delivery rate leaves again and does not
- * retry for a while.
+ * Sending harder there only adds loss, so entering is a trial: a flow that causes
+ * its own loss leaves again and does not retry for a while.
  */
 static bool enable = true;
 module_param(enable, bool, 0644);
@@ -175,15 +184,26 @@ MODULE_PARM_DESC(a_cruise, "loss-tolerant cruising pacing gain, 256 = 1.0");
 MODULE_PARM_DESC(a_rtts, "loss-tolerant bandwidth filter length in round trips");
 
 static atomic_t n_on = ATOMIC_INIT(0), n_off = ATOMIC_INIT(0);
-static atomic_t n_back = ATOMIC_INIT(0);
+static atomic_t n_back = ATOMIC_INIT(0), n_delay = ATOMIC_INIT(0);
+static atomic_t n_chk = ATOMIC_INIT(0);
+static bool fast_retry = true;
+module_param(fast_retry, bool, 0644);
+MODULE_PARM_DESC(fast_retry, "retry soon after an outage instead of backing off to 120s");
+static bool keep_bw = true;
+module_param(keep_bw, bool, 0644);
+MODULE_PARM_DESC(keep_bw, "keep the bandwidth estimate while the application sends little");
+static bool delay_probe = true;
+module_param(delay_probe, bool, 0644);
+MODULE_PARM_DESC(delay_probe, "in STARTUP, tell higher path delay from a full pipe");
 static int cnt_get(char *buf, const struct kernel_param *kp)
 {
-	return sprintf(buf, "%d %d %d\n", atomic_read(&n_on),
-		       atomic_read(&n_off), atomic_read(&n_back));
+	return sprintf(buf, "%d %d %d %d %d\n", atomic_read(&n_on),
+		       atomic_read(&n_off), atomic_read(&n_back),
+		       atomic_read(&n_delay), atomic_read(&n_chk));
 }
 static const struct kernel_param_ops cnt_ops = { .get = cnt_get };
 module_param_cb(flips, &cnt_ops, NULL, 0444);
-MODULE_PARM_DESC(flips, "times flows entered loss-tolerant mode, left it, and left it because it did not help");
+MODULE_PARM_DESC(flips, "loss-tolerant mode: entered, left, gave up; STARTUP delay rebases; loss checks");
 
 static bool bbr_aggr(const struct bbr *bbr)
 {
@@ -211,48 +231,124 @@ static void bbr_win_reset(struct sock *sk, u32 start)
 }
 
 /* Long-term bw sampling is off in loss-tolerant mode, so its fields hold the
- * trial: lt_bw is the delivery rate before entering (packets per 250ms),
- * lt_last_lost packs the loss before entering (permille) and the start time,
- * lt_last_delivered and lt_last_stamp are tp->delivered and tp->lost at start.
+ * trial: lt_bw is the bandwidth estimate it is compared with, lt_last_delivered
+ * and lt_last_stamp are tp->delivered and tp->lost at the start of the current
+ * interval, and lt_last_lost packs the start time (13 bits), the path loss known
+ * so far and the loss while pushing (8 bits each, permille).
  */
-static void bbr_trial_start(struct sock *sk, u32 now, u32 permille)
+static void bbr_trial_mark(struct sock *sk, u32 now, u32 before, u32 push)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
 
-	bbr->lt_last_lost = permille << 16 | now;
+	bbr->lt_last_lost = now | min(before, 255U) << 13 | min(push, 255U) << 21;
 	bbr->lt_last_delivered = tp->delivered;
 	bbr->lt_last_stamp = tp->lost;
 }
 
-/* Did loss rise since entering without the rate going up by half? Above
- * TRIAL_LOSS_MAX the rate does not matter: flows sharing a full link enter one
- * after another, so some of them gain at the expense of the others, and the
- * later ones start from loss the earlier ones caused.
- */
-static bool bbr_trial_failed(struct sock *sk, u32 now)
+static void bbr_trial_start(struct sock *sk, u32 now, u32 before)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+
+	bbr->chk = 0;
+	bbr->chk_own = 0;
+	bbr_trial_mark(sk, now, before, 0);
+}
+
+/* Loss since the last mark in permille, *pkts is the sample size */
+static u32 bbr_trial_loss(struct sock *sk, u32 *pkts)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
-	u32 before = bbr->lt_last_lost >> 16;
-	u32 el = (now - bbr->lt_last_lost) & WIN_MASK;
-	u32 del = tp->delivered - bbr->lt_last_delivered;
 	u32 lost = tp->lost - bbr->lt_last_stamp;
-	u32 loss;
-	bool failed;
+
+	*pkts = tp->delivered - bbr->lt_last_delivered + lost;
+	return *pkts ? div_u64((u64)lost * 1000, *pkts) : 0;
+}
+
+static u32 bbr_max_bw(const struct sock *sk);
+
+/* Judge an interval in loss-tolerant mode. Above TRIAL_LOSS_MAX it failed: many
+ * flows sharing a full link enter one after another, so the later ones start
+ * from loss the earlier ones caused, and one of them slowing down changes little.
+ * Below that, loss that rose without the rate going up by half is in doubt:
+ * either this flow causes it or the path got worse.
+ */
+enum { TRIAL_OK, TRIAL_DOUBT, TRIAL_FAILED };
+
+static int bbr_trial_judge(struct sock *sk, u32 now)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+	u32 before = bbr->lt_last_lost >> 13 & 255;
+	u32 el = (now - bbr->lt_last_lost) & WIN_MASK;
+	u32 pkts, loss = bbr_trial_loss(sk, &pkts);
 
 	if (el >= 120) {	/* mostly idle, start over */
 		bbr_trial_start(sk, now, before);
+		return TRIAL_OK;
+	}
+	if (el < 16 || pkts < 800)
+		return TRIAL_OK;
+	bbr_trial_start(sk, now, before);
+	if (loss > TRIAL_LOSS_MAX)
+		return TRIAL_FAILED;
+	if (loss > before + max(40U, before * 2 / 5) &&
+	    (u64)bbr_max_bw(sk) * 2 < (u64)bbr->lt_bw * 3)
+		return TRIAL_DOUBT;
+	return TRIAL_OK;
+}
+
+/* Find out by sending less for a moment: loss that this flow causes goes away,
+ * loss of the path stays. The clock is shared, so all flows of this host that
+ * are in doubt slow down together, else one of many flows on a full link would
+ * see no change. Path loss may drop by chance at that very moment, so it takes two
+ * checks in a row to blame this flow. Returns true if the loss was our own.
+ */
+static bool bbr_trial_check(struct sock *sk, u32 now)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+	u32 before = bbr->lt_last_lost >> 13 & 255;
+	u32 push = bbr->lt_last_lost >> 21;
+	u32 el = (now - bbr->lt_last_lost) & WIN_MASK;
+	u32 pkts, loss = bbr_trial_loss(sk, &pkts);
+
+	if (el >= 40) {
+		bbr_trial_start(sk, now, before);
 		return false;
 	}
-	if (el < 16 || del + lost < 800)
-		return false;
-	loss = div_u64((u64)lost * 1000, del + lost);
-	failed = loss > TRIAL_LOSS_MAX ||
-		 (loss > before + max(40U, before * 2 / 5) &&
-		  (u64)del * 2 < (u64)bbr->lt_bw * 3 * el);
-	bbr_trial_start(sk, now, before);
-	return failed;
+	switch (bbr->chk) {
+	case 1:		/* still pushing: loss right before slowing down */
+		if ((now & 15) >= 2 || el < 4 || pkts < 200)
+			break;
+		if (loss <= before + max(40U, before * 2 / 5)) {
+			bbr_trial_start(sk, now, before);	/* it is gone */
+			break;
+		}
+		bbr->chk = 2;
+		bbr_trial_mark(sk, now, before, loss);
+		break;
+	case 2:		/* slowed down, let queue and loss reports settle */
+		if (el >= 2) {
+			bbr->chk = 3;
+			bbr_trial_mark(sk, now, before, push);
+		}
+		break;
+	case 3:
+		if (el < 4 || pkts < 100)
+			break;
+		if (loss * 2 < push + min(before, push / 2)) {
+			if (bbr->chk_own)
+				return true;
+			bbr->chk_own = 1;
+			bbr->chk = 1;
+			bbr_trial_mark(sk, now, before, 0);
+			break;
+		}
+		bbr->lt_bw = bbr_max_bw(sk);
+		bbr_trial_start(sk, now, loss);
+		break;
+	}
+	return false;
 }
 
 static void bbr_aggr_leave(struct sock *sk)
@@ -261,6 +357,7 @@ static void bbr_aggr_leave(struct sock *sk)
 
 	bbr->aggr = 0;
 	bbr->aggr_hits = 0;
+	bbr->chk = 0;
 	atomic_inc(&n_off);
 	bbr_reset_lt_bw_sampling(sk);
 }
@@ -284,6 +381,16 @@ static void bbr_aggr_update(struct sock *sk, const struct rate_sample *rs)
 		return;
 	}
 
+	if (bbr->aggr && bbr->chk) {
+		if (bbr_trial_check(sk, now)) {
+			bbr_aggr_leave(sk);
+			atomic_inc(&n_back);
+			now += WIN_COOL;
+		}
+		bbr_win_reset(sk, now);
+		return;
+	}
+
 	bbr->win_del = min_t(u32, bbr->win_del + rs->acked_sacked, U16_MAX);
 	if (el < 4 && bbr->win_del < 60000)
 		return;
@@ -299,10 +406,18 @@ static void bbr_aggr_update(struct sock *sk, const struct rate_sample *rs)
 		return;
 	}
 	if (bbr->aggr) {
-		if (bbr_trial_failed(sk, now)) {
+		int res = bbr_trial_judge(sk, now);
+
+		if (res == TRIAL_FAILED) {
 			bbr_aggr_leave(sk);
 			atomic_inc(&n_back);
 			bbr_win_reset(sk, now + WIN_COOL);
+			return;
+		}
+		if (res == TRIAL_DOUBT) {
+			bbr->chk = 1;
+			atomic_inc(&n_chk);
+			bbr_win_reset(sk, now);
 			return;
 		}
 		vote = lost * 100 < READ_ONCE(off_pct) * total ||
@@ -323,11 +438,49 @@ static void bbr_aggr_update(struct sock *sk, const struct rate_sample *rs)
 			atomic_inc(&n_on);
 			bbr->lt_use_bw = 0;
 			bbr->lt_is_sampling = false;
-			bbr->lt_bw = bbr->win_del / max(el, 1U);
+			bbr->lt_bw = bbr_max_bw(sk);
 			bbr_trial_start(sk, now, lost * 1000 / total);
 		}
 	}
 	bbr_win_reset(sk, now);
+}
+
+/* During an outage the kernel doubles the retransmit timer again and again, up to
+ * 120s, and without TCP timestamps an ACK of a retransmit does not reset it. The
+ * peer may be back long before the timer fires. So keep retrying every 4 seconds
+ * while it is silent, and every second while data still arrives from it. How long
+ * the connection may stay silent before it is dropped does not change.
+ */
+static void bbr_backoff_limit(struct sock *sk)
+{
+	struct inet_connection_sock *icsk = inet_csk(sk);
+	bool alive = tcp_jiffies32 - icsk->icsk_ack.lrcvtime < icsk->icsk_rto;
+	u32 max_rto = max_t(u32, alive ? HZ / 2 : 2 * HZ,
+			    __tcp_set_rto(tcp_sk(sk)));
+
+	/* on a timeout the kernel doubles it right after this */
+	if (READ_ONCE(fast_retry) && icsk->icsk_rto > max_rto)
+		icsk->icsk_rto = max_rto;
+}
+
+static void bbr_backoff_end(struct sock *sk)
+{
+	struct inet_connection_sock *icsk = inet_csk(sk);
+	struct tcp_sock *tp = tcp_sk(sk);
+	u32 rto, age, when;
+
+	if (likely(!icsk->icsk_backoff) || !tp->packets_out ||
+	    icsk->icsk_pending != ICSK_TIME_RETRANS || !READ_ONCE(fast_retry))
+		return;
+	rto = max_t(u32, HZ, __tcp_set_rto(tp));
+	if (icsk->icsk_rto <= rto)
+		return;
+	icsk->icsk_rto = rto;
+	icsk->icsk_backoff = 0;
+	age = tcp_jiffies32 - tp->lsndtime;
+	when = age < rto ? rto - age : 1;
+	if (time_before(jiffies + when, icsk->icsk_timeout))
+		inet_csk_reset_xmit_timer(sk, ICSK_TIME_RETRANS, when, TCP_RTO_MAX);
 }
 
 /* Window length of bw filter (in rounds): */
@@ -821,6 +974,9 @@ static void bbr_reset_startup_mode(struct sock *sk)
 	struct bbr *bbr = inet_csk_ca(sk);
 
 	bbr->mode = BBR_STARTUP;
+	bbr->delay_lvl = 0;
+	bbr->delay_ref_us = 0;
+	bbr->round_rtt_us = ~0U;
 }
 
 static void bbr_reset_probe_bw_mode(struct sock *sk)
@@ -887,6 +1043,20 @@ static void bbr_lt_bw_interval_done(struct sock *sk, u32 bw)
 	bbr_reset_lt_bw_sampling_interval(sk);
 }
 
+/* Does this sample only show what the application sent? tcp_rate marks that, but
+ * not while a loss waits for its retransmit, which on a lossy path is most of the
+ * time. So also look for nothing left to send and less than half a BDP in flight.
+ */
+static bool bbr_app_limited(struct sock *sk, const struct rate_sample *rs)
+{
+	const struct bbr *bbr = inet_csk_ca(sk);
+
+	/* a loss check sends less on purpose, which is no news about the path */
+	return bbr->chk >= 2 || rs->is_app_limited ||
+	       (READ_ONCE(keep_bw) && !tcp_send_head(sk) &&
+		rs->prior_in_flight < bbr_bdp(sk, bbr_max_bw(sk), BBR_UNIT / 2));
+}
+
 /* Token-bucket traffic policers are common (see "An Internet-Wide Analysis of
  * Traffic Policing", SIGCOMM 2016). BBR detects token-bucket policers and
  * explicitly models their policed rate, to reduce unnecessary losses. We
@@ -926,7 +1096,7 @@ static void bbr_lt_bw_sampling(struct sock *sk, const struct rate_sample *rs)
 	}
 
 	/* To avoid underestimates, reset sampling if we run out of data. */
-	if (rs->is_app_limited) {
+	if (bbr_app_limited(sk, rs)) {
 		bbr_reset_lt_bw_sampling(sk);
 		return;
 	}
@@ -974,16 +1144,23 @@ static void bbr_update_bw(struct sock *sk, const struct rate_sample *rs)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
 	struct bbr *bbr = inet_csk_ca(sk);
+	bool limited;
 	u64 bw;
 
 	bbr->round_start = 0;
 	if (rs->delivered < 0 || rs->interval_us <= 0)
 		return; /* Not a valid observation */
 
+	limited = bbr_app_limited(sk, rs);
+
 	/* See if we've reached the next RTT */
 	if (!before(rs->prior_delivered, bbr->next_rtt_delivered)) {
 		bbr->next_rtt_delivered = tp->delivered;
-		bbr->rtt_cnt++;
+		/* rtt_cnt ages the bw filter. App-limited rounds say nothing
+		 * about the path, so they must not push out what is known.
+		 */
+		if (!limited || !READ_ONCE(keep_bw))
+			bbr->rtt_cnt++;
 		bbr->round_start = 1;
 		bbr->packet_conservation = 0;
 	}
@@ -1007,7 +1184,7 @@ static void bbr_update_bw(struct sock *sk, const struct rate_sample *rs)
 	 * network rate no matter how long. We automatically leave this
 	 * phase when app writes faster than the network can deliver :)
 	 */
-	if (!rs->is_app_limited || bw >= bbr_max_bw(sk)) {
+	if (!limited || bw >= bbr_max_bw(sk)) {
 		/* Incorporate new sample into our max bw filter. */
 		minmax_running_max(&bbr->bw, bbr_aggr(bbr) ? READ_ONCE(a_rtts) : bbr_bw_rtts, bbr->rtt_cnt, bw);
 	}
@@ -1082,13 +1259,50 @@ static void bbr_update_ack_aggregation(struct sock *sk,
  * cross-traffic or radio noise can go away. CUBIC Hystart shares a similar
  * design goal, but uses delay and inter-ACK spacing instead of bandwidth.
  */
+/* STARTUP caps inflight at a multiple of bw * min_rtt. If the path delay rises,
+ * inflight / rtt cannot grow any more and the cap itself looks like a full pipe.
+ * Both cases show a flat bandwidth and a high RTT, but they answer differently to
+ * more inflight: with higher path delay bandwidth follows, with a full pipe only
+ * the queue grows. So base the cap on the lowest RTT of the round, at
+ * 1.5 * bw * rtt, and give it two more rounds to show. Do this at the second flat
+ * round: the first may mix RTTs from before and after the rise. Our own queue can
+ * take the RTT to about 1.5 times the base, so do it again only well beyond that.
+ */
+static bool bbr_probe_delay(struct sock *sk, const struct rate_sample *rs)
+{
+	struct bbr *bbr = inet_csk_ca(sk);
+	u32 limit = bbr->delay_lvl ?
+		    bbr->delay_ref_us + bbr->delay_ref_us / 4 * 3 :
+		    bbr->min_rtt_us + bbr->min_rtt_us / 2;
+
+	if (!READ_ONCE(delay_probe) || bbr->full_bw_cnt != 2 ||
+	    bbr->delay_lvl == 3 || rs->losses ||
+	    inet_csk(sk)->icsk_ca_state != TCP_CA_Open ||
+	    bbr->round_rtt_us == ~0U || bbr->round_rtt_us <= limit)
+		return false;
+	bbr->delay_ref_us = bbr->round_rtt_us;
+	bbr->full_bw_cnt = 1;
+	return true;
+}
+
+/* bbr_bdp() works from min_rtt, so scale the gain to get 1.5 * bw * delay_ref */
+static int bbr_cwnd_gain_now(const struct bbr *bbr)
+{
+	u64 gain;
+
+	if (bbr->mode != BBR_STARTUP || !bbr->delay_lvl || !bbr->min_rtt_us)
+		return bbr->cwnd_gain;
+	gain = div_u64((u64)bbr->delay_ref_us * (BBR_UNIT * 3 / 2), bbr->min_rtt_us);
+	return clamp_t(u64, gain, bbr->cwnd_gain, BBR_UNIT * 64);
+}
+
 static void bbr_check_full_bw_reached(struct sock *sk,
 				      const struct rate_sample *rs)
 {
 	struct bbr *bbr = inet_csk_ca(sk);
 	u32 bw_thresh;
 
-	if (bbr_full_bw_reached(sk) || !bbr->round_start || rs->is_app_limited)
+	if (bbr_full_bw_reached(sk) || !bbr->round_start || bbr_app_limited(sk, rs))
 		return;
 
 	bw_thresh = (u64)bbr->full_bw * bbr_full_bw_thresh >> BBR_SCALE;
@@ -1098,6 +1312,10 @@ static void bbr_check_full_bw_reached(struct sock *sk,
 		return;
 	}
 	++bbr->full_bw_cnt;
+	if (bbr_probe_delay(sk, rs)) {
+		bbr->delay_lvl++;
+		atomic_inc(&n_delay);
+	}
 	bbr->full_bw_reached = bbr->full_bw_cnt >= bbr_full_bw_cnt;
 }
 
@@ -1220,6 +1438,10 @@ static void bbr_update_gains(struct sock *sk)
 			bbr->pacing_gain = min(i == 0 ? READ_ONCE(a_up) : i == 1 ?
 				READ_ONCE(a_down) : READ_ONCE(a_cruise), 1023U);
 			bbr->cwnd_gain = min(READ_ONCE(a_cwnd), 1023U);
+			if (bbr->chk >= 2) {	/* sending less on purpose */
+				bbr->pacing_gain = BBR_UNIT * 3 / 4;
+				bbr->cwnd_gain = bbr_cwnd_gain;
+			}
 		}
 		break;
 	case BBR_PROBE_RTT:
@@ -1234,10 +1456,16 @@ static void bbr_update_gains(struct sock *sk)
 
 static void bbr_update_model(struct sock *sk, const struct rate_sample *rs)
 {
+	struct bbr *bbr = inet_csk_ca(sk);
+
 	bbr_update_bw(sk, rs);
 	bbr_update_ack_aggregation(sk, rs);
 	bbr_update_cycle_phase(sk, rs);
+	if (bbr->mode == BBR_STARTUP && rs->rtt_us > 0)
+		bbr->round_rtt_us = min_t(u32, bbr->round_rtt_us, rs->rtt_us);
 	bbr_check_full_bw_reached(sk, rs);
+	if (bbr->mode == BBR_STARTUP && bbr->round_start)
+		bbr->round_rtt_us = ~0U;
 	bbr_check_drain(sk, rs);
 	bbr_update_min_rtt(sk, rs);
 	bbr_update_gains(sk);
@@ -1253,12 +1481,13 @@ static void bbr_main(struct sock *sk, const struct rate_sample *rs)
 	struct bbr *bbr = inet_csk_ca(sk);
 	u32 bw;
 
+	bbr_backoff_end(sk);
 	bbr_aggr_update(sk, rs);
 	bbr_update_model(sk, rs);
 
 	bw = bbr_bw(sk);
 	bbr_set_pacing_rate(sk, bw, bbr->pacing_gain);
-	bbr_set_cwnd(sk, rs, rs->acked_sacked, bw, bbr->cwnd_gain);
+	bbr_set_cwnd(sk, rs, rs->acked_sacked, bw, bbr_cwnd_gain_now(bbr));
 }
 
 static void bbr_init(struct sock *sk)
@@ -1283,6 +1512,8 @@ static void bbr_init(struct sock *sk)
 
 	minmax_reset(&bbr->bw, bbr->rtt_cnt, 0);  /* init max bw to 0 */
 
+	bbr->chk = 0;
+	bbr->chk_own = 0;
 	bbr->has_seen_rtt = 0;
 	bbr_init_pacing_rate_from_rtt(sk);
 
@@ -1291,7 +1522,6 @@ static void bbr_init(struct sock *sk)
 	bbr->full_bw_reached = 0;
 	bbr->full_bw = 0;
 	bbr->full_bw_cnt = 0;
-	bbr->cycle_mstamp = 0;
 	bbr->cycle_idx = 0;
 	bbr_reset_lt_bw_sampling(sk);
 	bbr_reset_startup_mode(sk);
@@ -1362,6 +1592,7 @@ static void bbr_set_state(struct sock *sk, u8 new_state)
 	if (new_state == TCP_CA_Loss) {
 		struct rate_sample rs = { .losses = 1 };
 
+		bbr_backoff_limit(sk);
 		bbr->prev_ca_state = TCP_CA_Loss;
 		bbr->full_bw = 0;
 		bbr->round_start = 1;	/* treat RTO like end of a round */
